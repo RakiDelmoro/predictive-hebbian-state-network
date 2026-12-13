@@ -1,0 +1,19 @@
+/workspaces/predictive-hebbian-state-network/.venv/lib/python3.12/site-packages/torch/_subclasses/functional_tensor.py:307: UserWarning: Failed to initialize NumPy: No module named 'numpy' (Triggered internally at /pytorch/torch/csrc/utils/tensor_numpy.cpp:84.)
+  cpu = _conversion_method_template(device=torch.device("cpu"))
+variant=phsn2 device=cuda vocab=41 corpus=2890 chars
+parameters=614420 state_mode=carried seed=0
+memory_init=random norm=1.0
+step    1 | lm 3.7212 | pred 0.00612 | total 3.7215 | ppl 41.31 | err 0.0660 | err+ 0.0984 | write 0.6501 | mass 1.3538 | nrg 0.3731 | gate 0.0502 | ynz 0.4695 | mem 6.550 [6.523 6.533 6.562 6.583] | gnorm 0.517->0.517 | 18 tok/s | state=carried
+step   50 | lm 3.2665 | pred 0.00040 | total 3.2665 | ppl 26.22 | err 0.0172 | err+ 0.0245 | write 0.5419 | mass 0.6452 | nrg 0.0629 | gate 0.0104 | ynz 0.7094 | mem 2.874 [2.400 2.763 3.071 3.264] | gnorm 0.180->0.180 | 27 tok/s | state=carried
+step  100 | lm 3.0328 | pred 0.00027 | total 3.0328 | ppl 20.75 | err 0.0164 | err+ 0.0215 | write 0.5715 | mass 0.6525 | nrg 0.0596 | gate 0.0094 | ynz 0.7822 | mem 2.580 [2.314 2.519 2.684 2.805] | gnorm 0.210->0.210 | 28 tok/s | state=carried
+step  150 | lm 2.9602 | pred 0.00025 | total 2.9602 | ppl 19.30 | err 0.0163 | err+ 0.0209 | write 0.5855 | mass 0.6481 | nrg 0.0581 | gate 0.0092 | ynz 0.7980 | mem 2.283 [2.161 2.224 2.331 2.417] | gnorm 0.282->0.282 | 28 tok/s | state=carried
+step  200 | lm 2.7173 | pred 0.00029 | total 2.7174 | ppl 15.14 | err 0.0169 | err+ 0.0218 | write 0.5836 | mass 0.6559 | nrg 0.0614 | gate 0.0096 | ynz 0.8019 | mem 2.015 [1.748 2.035 2.090 2.187] | gnorm 0.309->0.309 | 27 tok/s | state=carried
+step  250 | lm 2.7152 | pred 0.00029 | total 2.7152 | ppl 15.11 | err 0.0166 | err+ 0.0218 | write 0.5664 | mass 0.6608 | nrg 0.0725 | gate 0.0095 | ynz 0.7858 | mem 1.814 [1.645 1.725 1.865 2.021] | gnorm 0.547->0.547 | 27 tok/s | state=carried
+step  300 | lm 2.6113 | pred 0.00030 | total 2.6113 | ppl 13.62 | err 0.0166 | err+ 0.0225 | write 0.5504 | mass 0.6664 | nrg 0.0851 | gate 0.0096 | ynz 0.7697 | mem 1.726 [1.772 1.650 1.666 1.814] | gnorm 0.635->0.635 | 27 tok/s | state=carried
+step  350 | lm 2.6183 | pred 0.00029 | total 2.6183 | ppl 13.71 | err 0.0161 | err+ 0.0218 | write 0.5297 | mass 0.6665 | nrg 0.0900 | gate 0.0093 | ynz 0.7695 | mem 1.691 [1.581 1.498 1.700 1.986] | gnorm 1.002->1.000 | 27 tok/s | state=carried
+step  400 | lm 2.3239 | pred 0.00028 | total 2.3239 | ppl 10.22 | err 0.0167 | err+ 0.0214 | write 0.5611 | mass 0.6465 | nrg 0.0634 | gate 0.0095 | ynz 0.7841 | mem 1.428 [1.355 1.301 1.403 1.653] | gnorm 0.687->0.687 | 27 tok/s | state=carried
+step  450 | lm 2.3405 | pred 0.00026 | total 2.3405 | ppl 10.39 | err 0.0159 | err+ 0.0211 | write 0.5363 | mass 0.6482 | nrg 0.0727 | gate 0.0090 | ynz 0.7762 | mem 1.521 [1.427 1.354 1.477 1.826] | gnorm 0.735->0.735 | 27 tok/s | state=carried
+step  500 | lm 2.2597 | pred 0.00025 | total 2.2597 | ppl 9.58 | err 0.0153 | err+ 0.0206 | write 0.5110 | mass 0.6664 | nrg 0.0799 | gate 0.0087 | ynz 0.7670 | mem 1.488 [1.371 1.281 1.464 1.836] | gnorm 0.985->0.985 | 27 tok/s | state=carried
+first 50 steps: lm_loss 3.46064 pred_loss 0.00142 pred_error 0.02760 pred_error_active 0.04152 write_rate 0.56393 write_mass 0.81049 write_energy 0.12666 memory_norm 3.97563 gradient_norm_pre_clip 0.32677 gradient_norm_post_clip 0.32677
+last  50 steps: lm_loss 2.39831 pred_loss 0.00028 pred_error 0.01588 pred_error_active 0.02184 write_rate 0.52037 write_mass 0.66384 write_energy 0.08796 memory_norm 1.51789 gradient_norm_pre_clip 0.98149 gradient_norm_post_clip 0.87591
+log: /tmp/phsn-exp/phsn2_carried_seed0.jsonl
