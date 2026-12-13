@@ -9,20 +9,31 @@ import torch
 import torch.nn.functional as F
 
 from phsn import PHSN, PHSNConfig, PHSNState, detach_state, positive_l2_normalize
-from train_phsn import generate
+from train_phsn import VARIANTS, RecallTask, generate, merge_aux, run_chunked
 
 VOCAB = 32
 AUX_KEYS = {
     "pred_loss",
     "pred_error",
     "pred_error_active",
+    "pred_error_rel",
     "write_rate",
     "write_mass",
     "write_energy",
     "mean_gate",
     "y_nonzero",
+    "x_nonzero",
+    "base_y_nonzero",
+    "error_y_nonzero",
+    "key_norm",
+    "value_norm",
+    "update_norm",
+    "a_ctx_norm",
+    "a_pred_norm",
     "memory_norm",
     "layer_memory_norms",
+    "timescale_memory_norms",
+    "layer_write_energy",
 }
 
 
@@ -492,6 +503,214 @@ def test_aux_metrics():
     assert torch.allclose(aux["layer_memory_norms"], expected, atol=1e-6)
     assert torch.allclose(aux["memory_norm"], expected.mean(), atol=1e-6)
 
+    # Timescale state norm: [layers, timescales], mean over batch only.
+    assert aux["timescale_memory_norms"].shape == (cfg.layers, cfg.timescales)
+    per_scale = new_state.memory.norm(dim=(-2, -1)).mean(dim=2)
+    assert torch.allclose(aux["timescale_memory_norms"], per_scale, atol=1e-6)
+
+    # Per-layer write energy; with one layer it is the scalar write_energy.
+    assert aux["layer_write_energy"].shape == (cfg.layers,)
+    assert torch.allclose(aux["layer_write_energy"].sum(), aux["write_energy"], atol=1e-5)
+
+    # Norms and sparsity, recomputed from the trace for layer 0.
+    base_y = F.relu(model.decoder_y(trace["a_ctx"][:, 0]))
+    y = trace["y"][:, 0]
+    assert torch.allclose(aux["key_norm"], key.norm(dim=-1).mean(), atol=1e-5)
+    assert torch.allclose(aux["value_norm"], value.norm(dim=-1).mean(), atol=1e-5)
+    assert torch.allclose(
+        aux["update_norm"], (key.norm(dim=-1) * value.norm(dim=-1)).mean(), atol=1e-5
+    )
+    assert torch.allclose(aux["x_nonzero"], (x_in > 0).to(x_in.dtype).mean(), atol=1e-6)
+    assert torch.allclose(
+        aux["base_y_nonzero"], (base_y > 0).to(base_y.dtype).mean(), atol=1e-6
+    )
+    assert torch.allclose(
+        aux["error_y_nonzero"], (F.relu(e) > 0).to(e.dtype).mean(), atol=1e-6
+    )
+    assert torch.allclose(aux["y_nonzero"], (y > 0).to(y.dtype).mean(), atol=1e-6)
+    assert torch.allclose(
+        aux["pred_error_rel"], (e.norm(dim=-1) / x_in.norm(dim=-1)).mean(), atol=1e-5
+    )
+    # Raw read norms are positive and finite; they are the pre-LayerNorm reads.
+    assert 0 < aux["a_ctx_norm"] and 0 < aux["a_pred_norm"]
+    assert torch.isfinite(aux["a_ctx_norm"]) and torch.isfinite(aux["a_pred_norm"])
+
+
+def test_transition_write_key():
+    """Transition mode addresses the write by the previous activity."""
+    batch = 1
+    tokens = torch.tensor([[3, 7]], dtype=torch.long)
+    for write_key in ("current", "previous"):
+        model = make_model(layers=1, write_mode="coactivation", write_key=write_key)
+        cfg = model.config
+        trace = model(tokens, model.init_state(batch), return_trace=True)[2]["trace"]
+        x_in = positive_l2_normalize(F.relu(model.embedding(tokens)), cfg.eps).transpose(0, 1)
+        key = trace["key"][:, 0]  # [time, batch, n]
+
+        if write_key == "current":
+            # The v0.1 auto-association: addressed by the token being written.
+            assert torch.allclose(key[0], x_in[0], atol=1e-6)
+            assert torch.allclose(key[1], x_in[1], atol=1e-6)
+            # Not the transition address, which is what recall needs.
+            assert not torch.allclose(key[1], x_in[0], atol=1e-3)
+        else:
+            # Transition memory: at the value token the address is the key
+            # token's activity; the first token has no predecessor.
+            assert (key[0] == 0).all()
+            assert torch.allclose(key[1], x_in[0], atol=1e-6)
+            assert not torch.allclose(key[1], x_in[1], atol=1e-3)
+
+
+def test_transition_address_retrieval():
+    """One outer product key⊗value: the same key retrieves it, another does not."""
+    model = make_model(layers=1, write_key="previous")
+    cfg = model.config
+    # One-hot symbols make the two reads exactly orthogonal.
+    with torch.no_grad():
+        model.embedding.weight.zero_()
+        for i in range(4):
+            model.embedding.weight[i, i] = 1.0
+    value = torch.randn(cfg.d)
+    key_vec = torch.zeros(cfg.n)
+    key_vec[1] = 1.0
+    memory = torch.zeros(1, 1, 1, cfg.n, cfg.d)
+    memory[0, 0, 0] = key_vec.unsqueeze(-1) * value.unsqueeze(-2)
+    state = PHSNState(memory=memory, activity=torch.zeros(1, 1, cfg.n))
+
+    same = model(torch.tensor([[1]]), state, return_trace=True)[2]["trace"]["a_ctx"][:, 0]
+    other = model(torch.tensor([[2]]), state, return_trace=True)[2]["trace"]["a_ctx"][:, 0]
+    stored = model.blocks[0].message_norm(value.view(1, -1))
+
+    assert torch.allclose(same, stored, atol=1e-5)
+    assert F.cosine_similarity(same, stored, dim=-1).item() > 1 - 1e-5
+    assert other.abs().max().item() < 1e-6
+
+    _, _, aux_same = model(torch.tensor([[1]]), state, return_aux=True)
+    _, _, aux_other = model(torch.tensor([[2]]), state, return_aux=True)
+    assert torch.allclose(aux_same["a_ctx_norm"], value.norm(), atol=1e-5)
+    assert aux_other["a_ctx_norm"].item() < 1e-6
+
+
+def test_fixed_mapping_recall_task():
+    """A fixed mapping draws one key->value assignment, varied in order and query."""
+    task = RecallTask(4, 16, 16, 32, seed=3, fixed_mapping=True)
+    inputs, answers = task.sample(6)
+    mapping = task._mapping
+    keys, values = mapping
+    fixed = {int(k): int(v) + 16 for k, v in zip(keys, values)}
+    for row in range(6):
+        written = {
+            int(k): int(v)
+            for k, v in zip(inputs[row, 0:8:2], inputs[row, 1:8:2])
+        }
+        assert written == fixed
+        assert written[int(inputs[row, -1])] == int(answers[row])
+    # Order varies across examples, so memorising one sequence is not enough.
+    orders = {tuple(inputs[row, 0:8:2].tolist()) for row in range(6)}
+    assert len(orders) > 1
+
+
+def test_every_trainable_parameter_gets_a_gradient():
+    """No variant carries a parameter that exists but never learns."""
+    for name in (
+        "phsn0-current",
+        "phsn1-current",
+        "phsn1t-current",
+        "phsn1-coact-current",
+        "phsn2-current",
+        "phsn0-transition",
+        "phsn1-transition",
+        "phsn1-coact-transition",
+    ):
+        settings = {"vocab_size": VOCAB, "n": 64, "d": 16, "layers": 2, **VARIANTS[name]}
+        torch.manual_seed(0)
+        model = PHSN(PHSNConfig(**settings))
+        batch, time = 2, 5
+        tokens = tokens_of(batch, time, seed=40)
+        state = model.init_state(
+            batch, memory_init="random", generator=torch.Generator().manual_seed(41)
+        )
+        logits, _, aux = model(tokens, state, return_aux=True)
+        targets = tokens_of(batch * time, 1, seed=42).reshape(-1)
+        loss = F.cross_entropy(logits.reshape(-1, VOCAB), targets)
+        loss = loss + model.config.pred_loss_weight * aux["pred_loss"]
+        loss.backward()
+
+        names = dict(model.named_parameters())
+        for pname, p in names.items():
+            assert p.grad is not None, f"{name}: {pname} has no gradient"
+            assert torch.isfinite(p.grad).all(), f"{name}: {pname} non-finite gradient"
+            assert p.grad.abs().sum() > 0, f"{name}: {pname} has zero gradient"
+
+        # Parameters the variant must not create at all.
+        if not model.config.use_prediction:
+            assert not any(k.startswith("predictor") for k in names), name
+        if model.config.write_mode != "surprise":
+            assert not any(k.endswith("gamma_logit") for k in names), name
+        if model.config.timescales == 1:
+            assert not any(k.endswith("timescale_logits") for k in names), name
+        # The fixed surprise threshold is never a parameter.
+        assert not any(k.endswith("tau") for k in names)
+
+
+# Recall task -----------------------------------------------------------------
+
+
+def test_recall_task_layout():
+    task = RecallTask(pairs=8, num_keys=16, num_values=16, seq_len=64, seed=0)
+    inputs, answers = task.sample(4)
+
+    assert task.gap == 64 - 2 * 8 - 4
+    assert task.vocab_size == 16 + 16 + 3
+    assert inputs.shape == (4, 63) and answers.shape == (4,)
+    # Answers are value tokens; the value they encode is not at the query
+    # position, so the answer cannot be read off the last input token. The same
+    # value id may of course occur as another pair's value.
+    assert ((answers >= 16) & (answers < 32)).all()
+    assert (inputs[:, -1] != answers).all()
+    # Keys are distinct within an example, so the query names one pair.
+    keys = inputs[:, 0:16:2]
+    assert (keys.sort(dim=1).values.diff(dim=1) > 0).all()
+    # The last input token is the query key; its answer is the paired value.
+    for row in range(4):
+        written = {
+            int(k): int(v) for k, v in zip(inputs[row, 0:16:2], inputs[row, 1:16:2])
+        }
+        assert int(inputs[row, -1]) in written
+        assert written[int(inputs[row, -1])] == int(answers[row])
+    # Same seed, same examples.
+    again_inputs, again_answers = RecallTask(8, 16, 16, 64, seed=0).sample(4)
+    assert torch.equal(inputs, again_inputs) and torch.equal(answers, again_answers)
+    # Chance is 1/num_values, not 1/vocab_size.
+    assert task.num_values == 16
+
+
+def test_recall_reset_depends_on_chunk_boundary():
+    """Resetting at a chunk boundary changes the answer logits; one chunk cannot."""
+    task = RecallTask(pairs=4, num_keys=16, num_values=16, seq_len=32, seed=5)
+    model = make_model(layers=1, vocab_size=task.vocab_size)
+    inputs, _ = task.sample(3)
+    initial = model.init_state(
+        3, memory_init="random", generator=torch.Generator().manual_seed(6)
+    )
+
+    carried, _ = run_chunked(model, inputs, initial, initial, 2, False)
+    reset, _ = run_chunked(model, inputs, initial, initial, 2, True)
+    assert not torch.allclose(carried, reset)
+
+    single_carried, _ = run_chunked(model, inputs, initial, initial, 1, False)
+    single_reset, _ = run_chunked(model, inputs, initial, initial, 1, True)
+    assert torch.allclose(single_carried, single_reset)
+
+    # The aux merge is a token-weighted mean of per-chunk values.
+    auxes = [
+        {"a": torch.tensor(1.0), "v": torch.tensor([2.0, 4.0])},
+        {"a": torch.tensor(3.0), "v": torch.tensor([4.0, 8.0])},
+    ]
+    merged = merge_aux(auxes, [1, 3])
+    assert torch.allclose(merged["a"], torch.tensor(2.5))
+    assert torch.allclose(merged["v"], torch.tensor([3.5, 7.0]))
+
 
 # Config validation (section 4) ---------------------------------------------
 
@@ -510,6 +729,7 @@ def test_config_validation():
         dict(write_mode="surprise", use_prediction=False),
         dict(memory_init="noise"),
         dict(memory_init_norm=0.0),
+        dict(tie_predictor=True, use_prediction=False),
     ]
     for kwargs in bad:
         try:

@@ -51,6 +51,12 @@ class PHSNConfig:
     # "coactivation" or "surprise"
     write_mode: str = "surprise"
 
+    # Address of the rank-one write. "current" is the v0.1 auto-association
+    # (key = this token's activity). "previous" is a transition memory:
+    # key = the previous token's activity, so the state stores what followed
+    # a context instead of what co-occurred with a symbol.
+    write_key: str = "current"
+
     # Enables predictive read and prediction loss
     use_prediction: bool = True
 
@@ -83,11 +89,13 @@ class PHSNConfig:
         if self.tau < 0:
             raise ValueError(f"tau must be >= 0, got {self.tau}")
         if self.write_mode not in ("coactivation", "surprise"):
-            raise ValueError(
-                f"write_mode must be 'coactivation' or 'surprise', got {self.write_mode!r}"
-            )
+            raise ValueError(f"write_mode must be 'coactivation' or 'surprise', got {self.write_mode!r}")
+        if self.write_key not in ("current", "previous"):
+            raise ValueError(f"write_key must be 'current' or 'previous', got {self.write_key!r}")
         if self.write_mode == "surprise" and not self.use_prediction:
             raise ValueError("write_mode='surprise' requires use_prediction=True")
+        if self.tie_predictor and not self.use_prediction:
+            raise ValueError("tie_predictor=True requires use_prediction=True")
         if self.memory_init not in ("zero", "random"):
             raise ValueError(f"memory_init must be 'zero' or 'random', got {self.memory_init!r}")
         if self.memory_init_norm <= 0:
@@ -134,8 +142,13 @@ class PHSNBlock(nn.Module):
         self.decay_logits = nn.Parameter(
             torch.logit(torch.tensor(config.decay_init, dtype=torch.float32))
         )
-        self.timescale_logits = nn.Parameter(torch.zeros(config.timescales))
-        self.gamma_logit = nn.Parameter(torch.tensor(_inv_softplus(config.gamma_init)))
+        # A softmax over one logit is the constant 1: with a single timescale
+        # the mixture has exactly zero gradient, so it does not exist.
+        if config.timescales > 1:
+            self.timescale_logits = nn.Parameter(torch.zeros(config.timescales))
+        # gamma only scales the error term, which exists only in surprise mode.
+        if config.write_mode == "surprise":
+            self.gamma_logit = nn.Parameter(torch.tensor(_inv_softplus(config.gamma_init)))
         self.message_norm = nn.LayerNorm(config.d, elementwise_affine=False)
         # Fixed threshold in v0.1: a buffer, never a trainable parameter.
         self.register_buffer("tau", torch.tensor(float(config.tau)))
@@ -151,7 +164,10 @@ class PHSN(nn.Module):
         self.encoder = nn.Linear(config.n, config.d, bias=False)
         self.decoder_x = nn.Linear(config.d, config.n, bias=True)
         self.decoder_y = nn.Linear(config.d, config.n, bias=True)
-        self.predictor = nn.Linear(config.d, config.n, bias=True)
+        # No predictive read means no predictor: an unused Linear would be
+        # dead weight in the parameter budget and would never get a gradient.
+        if config.use_prediction:
+            self.predictor = nn.Linear(config.d, config.n, bias=True)
 
         self.lm_head = nn.Linear(config.n, config.vocab_size, bias=False)
 
@@ -174,7 +190,7 @@ class PHSN(nn.Module):
         nn.init.normal_(self.decoder_y.weight, std=0.02)
         # Negative bias encourages sparse positive outputs after ReLU.
         nn.init.constant_(self.decoder_y.bias, -0.1)
-        if not cfg.tie_predictor:
+        if cfg.use_prediction and not cfg.tie_predictor:
             nn.init.normal_(self.predictor.weight, std=0.02)
             nn.init.zeros_(self.predictor.bias)
         if not cfg.tie_embeddings:
@@ -248,16 +264,28 @@ class PHSN(nn.Module):
         logits_list: list[torch.Tensor] = []
         # Per token: {name: [layers, ...]}.
         trace_steps: list[dict[str, list[torch.Tensor]]] = []
-        trace_names = ("a_pred", "a_ctx", "x_hat", "e", "gate", "y")
+        # "key" is beyond the spec's trace list: it is what the address
+        # semantics are tested and debugged against.
+        trace_names = ("a_pred", "a_ctx", "x_hat", "e", "gate", "y", "key")
 
         pred_loss_sum = x_tokens.new_zeros(())
         pred_error_sum = x_tokens.new_zeros(())
+        active_error_sum = x_tokens.new_zeros(())
+        relative_error_sum = x_tokens.new_zeros(())
         write_rate_sum = x_tokens.new_zeros(())
         mean_gate_sum = x_tokens.new_zeros(())
         y_nonzero_sum = x_tokens.new_zeros(())
+        x_nonzero_sum = x_tokens.new_zeros(())
+        base_y_nonzero_sum = x_tokens.new_zeros(())
+        error_y_nonzero_sum = x_tokens.new_zeros(())
         write_mass_sum = x_tokens.new_zeros(())
         write_energy_sum = x_tokens.new_zeros(())
-        active_error_sum = x_tokens.new_zeros(())
+        key_norm_sum = x_tokens.new_zeros(())
+        value_norm_sum = x_tokens.new_zeros(())
+        update_norm_sum = x_tokens.new_zeros(())
+        a_ctx_norm_sum = x_tokens.new_zeros(())
+        a_pred_norm_sum = x_tokens.new_zeros(())
+        layer_write_energy = [x_tokens.new_zeros(()) for _ in range(cfg.layers)]
         count = 0
 
         for t in range(time):
@@ -270,16 +298,23 @@ class PHSN(nn.Module):
                 memory_k = layer_memory[l]  # this layer's memory before this token
 
                 # 2a. Combine the timescales: memory_k is [timescales, batch, n, d].
-                beta = torch.softmax(block.timescale_logits, dim=0)
-                memory_read = torch.einsum("k,kbnd->bnd", beta, memory_k)
+                if cfg.timescales > 1:
+                    beta = torch.softmax(block.timescale_logits, dim=0)
+                    memory_read = torch.einsum("k,kbnd->bnd", beta, memory_k)
+                else:
+                    memory_read = memory_k[0]
 
-                # 2b. Contextual read: current activity queries memory.
-                a_ctx = block.message_norm(torch.einsum("bnd,bn->bd", memory_read, x_in))
+                # 2b. Contextual read: current activity queries memory. The norm
+                # is taken before message_norm: LayerNorm without affine already
+                # returns a fixed-norm row, so the raw read is the informative one.
+                a_ctx_raw = torch.einsum("bnd,bn->bd", memory_read, x_in)
+                a_ctx = block.message_norm(a_ctx_raw)
 
                 # 2c. Predictive read: previous token's activity queries memory.
                 # Past-only: never touches x_in.
                 if predict:
-                    a_pred = block.message_norm(torch.einsum("bnd,bn->bd", memory_read, h_prev))
+                    a_pred_raw = torch.einsum("bnd,bn->bd", memory_read, h_prev)
+                    a_pred = block.message_norm(a_pred_raw)
 
                     # 2d. Predict the current activation; error is detached.
                     x_hat = F.relu(self.predictor(a_pred))
@@ -291,14 +326,23 @@ class PHSN(nn.Module):
                     gate = gate / (1.0 + gate)
 
                 # 2f. Route the current activity.
+                base_y = F.relu(self.decoder_y(a_ctx))
                 if surprise:
                     gamma = F.softplus(block.gamma_logit)
-                    y = (F.relu(self.decoder_y(a_ctx)) + gamma * F.relu(e)) * x_in
+                    y = (base_y + gamma * F.relu(e)) * x_in
                 else:
-                    y = F.relu(self.decoder_y(a_ctx)) * x_in
+                    y = base_y * x_in
 
-                # 2g. Select the memory value.
-                if surprise:
+                # 2g. Select the memory key and value. In transition mode the
+                # address is the previous activity and the gate stays on the
+                # content: gating the key would distort the address itself.
+                if cfg.write_key == "previous":
+                    key = h_prev
+                    if surprise:
+                        value = block.message_norm(self.encoder(gate * e))
+                    else:
+                        value = block.message_norm(self.encoder(y))
+                elif surprise:
                     key = gate * x_in
                     value = block.message_norm(self.encoder(e))
                 else:
@@ -324,6 +368,7 @@ class PHSN(nn.Module):
                 if return_trace:
                     step_trace["a_ctx"].append(a_ctx)
                     step_trace["y"].append(y)
+                    step_trace["key"].append(key)
                     if predict:
                         step_trace["a_pred"].append(a_pred)
                         step_trace["x_hat"].append(x_hat)
@@ -331,24 +376,42 @@ class PHSN(nn.Module):
                         step_trace["gate"].append(gate)
 
                 if return_aux:
-                    y_nonzero_sum = y_nonzero_sum + (y > 0).to(y.dtype).mean()
+                    key_n = key.norm(dim=-1)
+                    value_n = value.norm(dim=-1)
+                    energy = (key_n.square() * value_n.square()).mean()
                     write_mass_sum = write_mass_sum + key.sum(dim=-1).mean()
-                    write_energy_sum = write_energy_sum + (
-                        key.square().sum(dim=-1) * value.square().sum(dim=-1)
-                    ).mean()
+                    write_energy_sum = write_energy_sum + energy
+                    layer_write_energy[l] = layer_write_energy[l] + energy
+                    key_norm_sum = key_norm_sum + key_n.mean()
+                    value_norm_sum = value_norm_sum + value_n.mean()
+                    update_norm_sum = update_norm_sum + (key_n * value_n).mean()
+                    a_ctx_norm_sum = a_ctx_norm_sum + a_ctx_raw.norm(dim=-1).mean()
+                    x_nonzero_sum = x_nonzero_sum + (x_in > 0).to(x_in.dtype).mean()
+                    base_y_nonzero_sum = base_y_nonzero_sum + (
+                        base_y > 0
+                    ).to(base_y.dtype).mean()
+                    y_nonzero_sum = y_nonzero_sum + (y > 0).to(y.dtype).mean()
                     if predict:
                         pred_error_sum = pred_error_sum + e.abs().mean()
+                        # x_in is unit-norm per token, so this is the L2 error.
+                        relative_error_sum = relative_error_sum + (
+                            e.norm(dim=-1) / x_in.norm(dim=-1).clamp_min(cfg.eps)
+                        ).mean()
                         mean_gate_sum = mean_gate_sum + gate.mean()
+                        a_pred_norm_sum = a_pred_norm_sum + a_pred_raw.norm(dim=-1).mean()
+                        error_y_nonzero_sum = error_y_nonzero_sum + (
+                            F.relu(e) > 0
+                        ).to(x_in.dtype).mean()
                         # |e| over the active coordinates (x_in > 0) only,
-                        # averaged per token and layer so that each one counts
-                        # equally however sparse its support is.
+                        # pooled over the batch within a token and layer so that
+                        # each one counts equally however sparse its support is.
                         active = x_in > 0
                         active_error_sum = active_error_sum + (
                             e.abs().sum() / active.sum().clamp_min(1)
                         )
-                    if surprise:
-                        write_rate_sum = write_rate_sum + (gate > 0).to(gate.dtype).mean()
-                    else:
+                        if surprise:
+                            write_rate_sum = write_rate_sum + (gate > 0).to(gate.dtype).mean()
+                    if not surprise:
                         # Nothing is gated in coactivation mode: report the
                         # support that was actually written (key = x_in).
                         write_rate_sum = write_rate_sum + (key > 0).to(key.dtype).mean()
@@ -371,22 +434,45 @@ class PHSN(nn.Module):
             aux = {}
         if return_aux:
             denom = max(count, 1)
-            # write_mass:         mean L1 norm of the key (synaptic weight added)
-            # write_energy:       mean ‖key ⊗ value‖_F² = ‖key‖₂²·‖value‖₂²
-            # pred_error_active:  mean |e| over coordinates with x_in > 0
-            # layer_memory_norms: per-layer mean Frobenius norm, shape [layers]
+            # Per-layer accumulators already average over the batch, so only
+            # the token count divides them.
+            per_layer_denom = max(time, 1)
+            # write_mass:       mean L1 norm of the key (weight actually added)
+            # write_energy:     mean ‖key ⊗ value‖_F² = ‖key‖₂²·‖value‖₂²
+            # update_norm:      mean ‖key ⊗ value‖_F (same, unsquared)
+            # key/value_norm:   what the energy ratio is made of
+            # pred_error_active: |e| over the coordinates with x_in > 0
+            # pred_error_rel:   ‖e‖₂ / ‖x_in‖₂
+            # *_nonzero:        base_y = relu(Dy(a_ctx)), error_y = relu(e),
+            #                   y = final routed activity, x = x_in
+            # *_norm:           norms of the raw reads, before message_norm
+            # timescale_memory_norms: [layers, timescales]
+            # layer_write_energy:     [layers]
             aux.update(
                 {
                     "pred_loss": pred_loss_sum / denom,
                     "pred_error": pred_error_sum / denom,
                     "pred_error_active": active_error_sum / denom,
+                    "pred_error_rel": relative_error_sum / denom,
                     "write_rate": write_rate_sum / denom,
                     "write_mass": write_mass_sum / denom,
                     "write_energy": write_energy_sum / denom,
                     "mean_gate": mean_gate_sum / denom,
                     "y_nonzero": y_nonzero_sum / denom,
+                    "x_nonzero": x_nonzero_sum / denom,
+                    "base_y_nonzero": base_y_nonzero_sum / denom,
+                    "error_y_nonzero": error_y_nonzero_sum / denom,
+                    "key_norm": key_norm_sum / denom,
+                    "value_norm": value_norm_sum / denom,
+                    "update_norm": update_norm_sum / denom,
+                    "a_ctx_norm": a_ctx_norm_sum / denom,
+                    "a_pred_norm": a_pred_norm_sum / denom,
                     "memory_norm": new_state.memory.norm(dim=(-2, -1)).mean(),
                     "layer_memory_norms": new_state.memory.norm(dim=(-2, -1)).mean(dim=(1, 2)),
+                    "timescale_memory_norms": new_state.memory.norm(dim=(-2, -1)).mean(dim=2),
+                    "layer_write_energy": torch.stack(
+                        [v / per_layer_denom for v in layer_write_energy]
+                    ),
                 }
             )
         if return_trace:
