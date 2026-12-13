@@ -8,7 +8,14 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from phsn import PHSN, PHSNConfig, PHSNState, detach_state, positive_l2_normalize
+from phsn import (
+    PHSN,
+    PHSNConfig,
+    PHSNState,
+    address_code,
+    detach_state,
+    positive_l2_normalize,
+)
 from train_phsn import VARIANTS, RecallTask, generate, merge_aux, run_chunked
 
 VOCAB = 32
@@ -591,6 +598,57 @@ def test_transition_address_retrieval():
     assert aux_other["a_ctx_norm"].item() < 1e-6
 
 
+def test_centered_addresses_are_distinguishable():
+    """ReLU's shared offset makes raw addresses overlap; centering fixes it.
+
+    This is the failure mode that made every recall run ignore its state: with
+    every pair of symbols at ~0.3 cosine, a read returns a mixture of ~24
+    traces and the target is no larger than the crosstalk.
+    """
+    torch.manual_seed(0)
+    model = make_model(n=512, layers=1)
+    with torch.no_grad():
+        raw = torch.relu(model.embedding(torch.arange(VOCAB)))
+        plain = address_code(raw)
+        centered = address_code(raw, center=True)
+
+        def mean_offdiag(codes):
+            g = codes @ codes.T
+            upper = torch.triu(torch.ones_like(g), diagonal=1) == 1
+            return g[upper].abs().mean()
+
+        assert mean_offdiag(plain) > 0.2, "the uncentered degeneration should be visible"
+        assert mean_offdiag(centered) < 0.08
+
+        # Retrieval of one rank-one trace among four, with unit values.
+        values = torch.randn(4, 64)
+        values = values / values.norm(dim=-1, keepdim=True)
+        memory = centered[:4].T @ values
+        read = centered[0] @ memory
+        cos = (read @ values[0]) / (read.norm() * values[0].norm())
+        assert cos > 0.9, cos.item()
+
+
+def test_address_center_uses_centered_codes():
+    """The flag must change both the query and the write address."""
+    model = make_model(
+        layers=1, address_center=True, write_mode="coactivation", write_key="previous"
+    )
+    tokens = torch.randint(0, VOCAB, (2, 6))
+    state = model.init_state(2, memory_init="random", generator=torch.Generator().manual_seed(0))
+    logits, new_state, aux = model(tokens, state, return_trace=True)
+    trace = aux["trace"]
+    with torch.no_grad():
+        x_in = positive_l2_normalize(torch.relu(model.embedding(tokens)), model.config.eps)
+        x_in = x_in.transpose(0, 1)  # [time, batch, n]
+    key = trace["key"][:, 0]  # layer 0, [time, batch, n]
+    # Transition address: the previous token's code, zero at t=0.
+    assert torch.allclose(key[1:], address_code(x_in[:-1], center=True), atol=1e-6)
+    assert key[0].abs().max() < 1e-6
+    # The stored activity itself stays positive; centering happens at use time.
+    assert (new_state.activity >= 0).all()
+
+
 def test_fixed_mapping_recall_task():
     """A fixed mapping draws one key->value assignment, varied in order and query."""
     task = RecallTask(4, 16, 16, 32, seed=3, fixed_mapping=True)
@@ -661,7 +719,11 @@ def test_recall_task_layout():
     inputs, answers = task.sample(4)
 
     assert task.gap == 64 - 2 * 8 - 4
-    assert task.vocab_size == 16 + 16 + 3
+    assert task.vocab_size == 16 + 16 + 2 + 4
+    # Filler is random over its own ids, never one repeated constant.
+    filler = inputs[:, 16 : 16 + task.gap]
+    assert filler.min() >= task.filler_start and filler.max() < task.vocab_size
+    assert filler.unique().numel() > 1
     assert inputs.shape == (4, 63) and answers.shape == (4,)
     # Answers are value tokens; the value they encode is not at the query
     # position, so the answer cannot be read off the last input token. The same

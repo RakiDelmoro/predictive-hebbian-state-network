@@ -163,6 +163,7 @@ class RecallTask:
         seq_len: int,
         seed: int,
         fixed_mapping: bool = False,
+        num_fillers: int = 4,
     ) -> None:
         if not 1 <= pairs <= num_keys:
             raise ValueError(
@@ -180,8 +181,12 @@ class RecallTask:
         self.gap = seq_len - 2 * pairs - 4
         self.sep = num_keys + num_values
         self.qmark = self.sep + 1
-        self.filler = self.qmark + 1
-        self.vocab_size = self.filler + 1
+        # Filler is drawn uniformly from its own ids, never a repeated constant:
+        # a transition memory writing 40 identical tokens would put 40 traces on
+        # one address and bury every pair under a single dominant direction.
+        self.filler_start = self.qmark + 1
+        self.num_fillers = num_fillers
+        self.vocab_size = self.filler_start + num_fillers
         self.fixed_mapping = fixed_mapping
         self._mapping: tuple[torch.Tensor, torch.Tensor] | None = None
         self.gen = torch.Generator().manual_seed(seed)
@@ -214,7 +219,12 @@ class RecallTask:
         tokens = torch.empty(batch, self.seq_len, dtype=torch.long)
         tokens[:, 0 : 2 * p : 2] = keys
         tokens[:, 1 : 2 * p : 2] = values + nk
-        tokens[:, 2 * p : 2 * p + self.gap] = self.filler
+        tokens[:, 2 * p : 2 * p + self.gap] = torch.randint(
+            self.filler_start,
+            self.filler_start + self.num_fillers,
+            (batch, self.gap),
+            generator=gen,
+        )
         tokens[:, 2 * p + self.gap] = self.sep
         tokens[:, 2 * p + self.gap + 1] = self.qmark
         tokens[:, 2 * p + self.gap + 2] = query_key
@@ -269,21 +279,27 @@ def evaluate_recall(
     initial: PHSNState,
     chunks: int,
     reset: bool,
+    start: PHSNState | None = None,
 ) -> tuple[float, float]:
-    """Answer accuracy and cross-entropy, one example's state per batch row."""
+    """Answer accuracy and cross-entropy, one example's state per batch row.
+
+    `start` overrides the per-example starting state, which is how the
+    zero-memory control runs: the same inputs with nothing carried in.
+    """
     was_training = model.training
     model.eval()
-    batch = initial.memory.shape[2]
+    base = initial if start is None else start
+    batch = base.memory.shape[2]
     correct, loss_sum, seen = 0, 0.0, 0
     for lo in range(0, inputs.shape[0], batch):
         x = inputs[lo : lo + batch]
         y = answers[lo : lo + batch]
         rows = x.shape[0]
-        state = initial
+        state = base
         if rows != batch:
             state = PHSNState(
-                memory=initial.memory[:, :, :rows],
-                activity=initial.activity[:, :rows],
+                memory=base.memory[:, :, :rows],
+                activity=base.activity[:, :rows],
             )
         logits, _ = run_chunked(model, x, state, state, chunks, reset)
         final = logits[:, -1]
@@ -414,6 +430,45 @@ VARIANTS: dict[str, dict] = {
         write_key="previous",
         timescales=2,
         decay_init=(0.7, 0.97),
+        tie_predictor=False,
+    ),
+    # Centered addresses: same transition memory, but an activity is
+    # mean-subtracted before it addresses or queries the state. Uncentered
+    # activations overlap by ~0.32 cosine; centered by ~0.03.
+    "phsn0-transition-c": dict(
+        use_prediction=False,
+        write_mode="coactivation",
+        write_key="previous",
+        address_center=True,
+        timescales=1,
+        decay_init=(0.97,),
+        tie_predictor=False,
+    ),
+    "phsn1-coact-transition-c": dict(
+        use_prediction=True,
+        write_mode="coactivation",
+        write_key="previous",
+        address_center=True,
+        timescales=1,
+        decay_init=(0.97,),
+        tie_predictor=False,
+    ),
+    "phsn1-transition-c": dict(
+        use_prediction=True,
+        write_mode="surprise",
+        write_key="previous",
+        address_center=True,
+        timescales=1,
+        decay_init=(0.97,),
+        tie_predictor=False,
+    ),
+    "phsn1-transition-c-fast": dict(
+        use_prediction=True,
+        write_mode="surprise",
+        write_key="previous",
+        address_center=True,
+        timescales=1,
+        decay_init=(0.7,),
         tie_predictor=False,
     ),
 }
@@ -829,6 +884,15 @@ def train_recall(args: argparse.Namespace) -> None:
             eval_acc_reset, eval_loss_reset = evaluate_recall(
                 model, eval_inputs, eval_answers, eval_state, args.chunks, True
             )
+            # Same inputs, no memory at all: separates "uses the state" from
+            # "learned the value marginal".
+            zero_state = PHSNState(
+                memory=torch.zeros_like(eval_state.memory),
+                activity=torch.zeros_like(eval_state.activity),
+            )
+            eval_acc_zero, eval_loss_zero = evaluate_recall(
+                model, eval_inputs, eval_answers, eval_state, args.chunks, False, zero_state
+            )
 
         record = {
             "step": step,
@@ -870,6 +934,8 @@ def train_recall(args: argparse.Namespace) -> None:
             "eval_loss_carried": eval_loss,
             "eval_accuracy_reset": eval_acc_reset,
             "eval_loss_reset": eval_loss_reset,
+            "eval_accuracy_zerostate": eval_acc_zero,
+            "eval_loss_zerostate": eval_loss_zero,
         }
         history.append(record)
 
@@ -878,6 +944,7 @@ def train_recall(args: argparse.Namespace) -> None:
                 f"step {step:4d} | loss {record['lm_loss']:.4f} | acc {record['accuracy']:.3f} "
                 f"| gap {task.gap:3d} | eval carried {eval_acc:.3f}/{eval_loss:.3f} "
                 f"reset {eval_acc_reset:.3f}/{eval_loss_reset:.3f} "
+                f"zero {eval_acc_zero:.3f}/{eval_loss_zero:.3f} "
                 f"| nrg {record['write_energy']:.4f} | mem {record['memory_norm']:.3f} "
                 f"| gnorm {record['gradient_norm_pre_clip']:.3f}"
                 f"->{record['gradient_norm_post_clip']:.3f}"

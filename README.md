@@ -15,6 +15,7 @@ no RoPE/ALiBi, no consolidation, no biological simulation. Three files, no packa
 | Surprise write is cheaper than coactivation write | measured: ~770× lower write energy at ~equal loss, one seed |
 | That saving converts into better memory at a fixed state budget | **not established** |
 | Transition addressing makes key→value recall representable | verified at the state level |
+| Addresses from ReLU activities are distinguishable | **no** without centering: 0.317 mean off-diagonal cosine |
 | Transition memory solves associative recall | **not yet** — see Recall below |
 
 The tests establish implementation correctness. The runs establish that every variant
@@ -87,6 +88,26 @@ key→value binding is representable — a trace written at token `t+1` is addre
 `write_key="current"` it is not: the trace is addressed by the value token itself, so a
 query with the key can never reach it. That is why the recall task is used to compare them.
 
+### Address degeneracy
+
+The read is linear in the address: `read = Σ_i (k_i · q) v_i`. Retrieval needs
+off-target overlaps far smaller than the target's. Measured on the model's own
+activations with `n=2048`, `relu(embedding)` and L2 normalization:
+
+| Code | mean off-diagonal cosine |
+|---|---|
+| `relu(embedding)`, normalized (spec behaviour) | **0.317** |
+| `relu(embedding) − per-vector mean` | 0.030 |
+| raw embedding, no ReLU | 0.018 |
+
+`relu(z) = z/2 + |z|/2`, and the `|z|/2` term is nearly the same for every symbol,
+so all addresses share a large positive offset that L2 normalization cannot remove.
+With 24 traces in the state (4 pairs + 20 filler), one example gives
+`cos(read, target) = 0.488` — half the retrieved vector is crosstalk, and the target
+is no larger than the sum of the interference. `address_center=True` subtracts the
+per-vector mean of the activity at *use* time (the stored activity is unchanged and
+stays positive) and lifts the same measurement to ~0.99.
+
 ### Positive normalization
 
 `positive_l2_normalize` divides by the L2 norm without subtracting a mean, so ReLU
@@ -110,6 +131,10 @@ All variants are configuration flags on one class.
 | `phsn1-coact-transition` | on | coactivation | previous | 1 | 0.7 |
 | `phsn1-transition-slow` | on | surprise | previous | 1 | 0.97 |
 | `phsn2-transition` | on | surprise | previous | 2 | 0.7, 0.97 |
+| `phsn0-transition-c` | off | coactivation | previous, centered | 1 | 0.97 |
+| `phsn1-coact-transition-c` | on | coactivation | previous, centered | 1 | 0.97 |
+| `phsn1-transition-c` | on | surprise | previous, centered | 1 | 0.97 |
+| `phsn1-transition-c-fast` | on | surprise | previous, centered | 1 | 0.7 |
 
 Legacy names `phsn0`, `phsn1`, `phsn1t`, `phsn1-coact`, `phsn2`, `phsn0-zero` are aliases
 of the `-current` variants, kept so the committed baseline runs reproduce with their
@@ -210,15 +235,25 @@ help on this corpus, which has no long-range structure to store.
 | fixed mapping | 4 pairs, 64 tok, decay 0.7 | 1.000 | 1.000 | learned in the weights, not the state: one mapping makes the answer a function of the query key alone |
 | random mapping | 8 pairs, 64 tok, decay 0.7 | 0.086 | 0.086 | at chance; `0.7^44 = 1.6e-7`, the pair trace is gone before the query |
 | random mapping | 4 pairs, 12 tok, decay 0.7 | 0.133 | 0.062 | state first shows an effect after step 450 of 500; 500 steps is too few |
-| random mapping, 0.97 | 8 pairs, 64 tok | pending | pending | same architecture, reachable horizon |
+| random mapping, 0.97 | 8 pairs, 64 tok | 0.070 | 0.070 | 1000 steps; horizon was reachable and the state was still ignored |
+| random filler, 0.97 | 8 pairs, 64 tok | 0.086 | 0.086 | 1500 steps; `carried == reset == zero`, loss 2.786 vs the 2.773 floor |
+| random filler, lr 1e-3 | 4 pairs, 32 tok | 0.125 | 0.062 | `carried == zero` exactly; the reset control is out of distribution (see below) |
 
-The 64-token failure is a horizon limit, not an addressing bug: with decay 0.7 a trace
-`t` tokens old is `0.7^t` relative to the freshest write, which underflows against the
-recent filler writes over a 44-token gap.
+The first 64-token failure was a horizon limit: with decay 0.7 a trace `t` tokens old is
+`0.7^t` relative to the freshest write, which underflows over a 44-token gap. Fixing the
+horizon (0.97) and the filler (random ids instead of one repeated constant) did **not**
+fix recall, which is what led to the address measurement above.
+
+**The reset control is confounded.** Resetting mid-sequence installs the random initial
+memory, a state the model never sees during training, so it degrades every prediction
+(loss 4.58 instead of 2.77) rather than removing information. The valid control is
+`eval_accuracy_zerostate`: same inputs, no memory at all. When `carried == zerostate`,
+the answer does not depend on the state. The proper carried-vs-reset ablation trains two
+models, one with `--reset-state`, and compares them.
 
 ## Tests
 
-22 tests: shapes, gradient flow (every trainable parameter, every variant), causality,
+24 tests: shapes, gradient flow (every trainable parameter, every variant), causality,
 past-only predictive read, state persistence, state decay ordering, sparsity bounds and
 exact zeros, no NaNs, detachment, generation carrying state, chunk-equals-token-by-token,
 two-chunks-equals-concatenation, memory initialization, the zero-start degeneracy, aux

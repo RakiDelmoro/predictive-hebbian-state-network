@@ -57,6 +57,12 @@ class PHSNConfig:
     # a context instead of what co-occurred with a symbol.
     write_key: str = "current"
 
+    # Subtract the per-vector mean before an activity becomes a read query or a
+    # write address. Off by default (spec: positive activations are never
+    # shifted); ReLU's shared positive offset makes uncentered addresses
+    # overlap by ~0.32 cosine, which drowns retrieval.
+    address_center: bool = False
+
     # Enables predictive read and prediction loss
     use_prediction: bool = True
 
@@ -109,6 +115,20 @@ class PHSNState:
 
     # [layers, batch, n]
     activity: torch.Tensor
+
+
+def address_code(x: torch.Tensor, eps: float = 1e-6, center: bool = False) -> torch.Tensor:
+    """Turn an activity into a memory address.
+
+    `center` removes the per-vector mean first. ReLU output carries a large
+    positive offset shared by every symbol, so uncentered addresses from
+    different tokens overlap by ~0.32 cosine in n=2048; the read is then a
+    mixture of ~24 traces and the target is not decodable. Subtracting the
+    mean drops that overlap to ~0.03 without touching the stored activity.
+    """
+    if center:
+        x = x - x.mean(dim=-1, keepdim=True)
+    return x / x.norm(dim=-1, keepdim=True).clamp_min(eps)
 
 
 def positive_l2_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -307,13 +327,15 @@ class PHSN(nn.Module):
                 # 2b. Contextual read: current activity queries memory. The norm
                 # is taken before message_norm: LayerNorm without affine already
                 # returns a fixed-norm row, so the raw read is the informative one.
-                a_ctx_raw = torch.einsum("bnd,bn->bd", memory_read, x_in)
+                q_ctx = address_code(x_in, cfg.eps, cfg.address_center)
+                a_ctx_raw = torch.einsum("bnd,bn->bd", memory_read, q_ctx)
                 a_ctx = block.message_norm(a_ctx_raw)
 
                 # 2c. Predictive read: previous token's activity queries memory.
                 # Past-only: never touches x_in.
                 if predict:
-                    a_pred_raw = torch.einsum("bnd,bn->bd", memory_read, h_prev)
+                    q_pred = address_code(h_prev, cfg.eps, cfg.address_center)
+                    a_pred_raw = torch.einsum("bnd,bn->bd", memory_read, q_pred)
                     a_pred = block.message_norm(a_pred_raw)
 
                     # 2d. Predict the current activation; error is detached.
@@ -337,16 +359,16 @@ class PHSN(nn.Module):
                 # address is the previous activity and the gate stays on the
                 # content: gating the key would distort the address itself.
                 if cfg.write_key == "previous":
-                    key = h_prev
+                    key = address_code(h_prev, cfg.eps, cfg.address_center)
                     if surprise:
                         value = block.message_norm(self.encoder(gate * e))
                     else:
                         value = block.message_norm(self.encoder(y))
                 elif surprise:
-                    key = gate * x_in
+                    key = gate * address_code(x_in, cfg.eps, cfg.address_center)
                     value = block.message_norm(self.encoder(e))
                 else:
-                    key = x_in
+                    key = address_code(x_in, cfg.eps, cfg.address_center)
                     value = block.message_norm(self.encoder(y))
 
                 # 2h. Rank-one Hebbian update of every timescale.
