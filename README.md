@@ -1,5 +1,3 @@
-# predictive-hebbian-state-network
-Research prototype, testing whether surprise-gated Hebbian writes into sparse, multi-timescale synaptic memory improve memory efficiency and long-context language modeling.
 # Predictive Hebbian State Network (PHSN v0.1)
 
 Research prototype testing one hypothesis: **at a fixed parameter and state budget, does
