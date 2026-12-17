@@ -16,7 +16,7 @@ no RoPE/ALiBi, no consolidation, no biological simulation. Three files, no packa
 | That saving converts into better memory at a fixed state budget | **not established** |
 | Transition addressing makes key→value recall representable | verified at the state level |
 | Addresses from ReLU activities are distinguishable | **no** without centering: 0.317 mean off-diagonal cosine |
-| Transition memory solves associative recall | **not yet** — see Recall below |
+| Transition memory solves associative recall | **no** — centered addresses stay at chance: carried 0.039–0.086 vs zerostate 0.039–0.109 over 12 grid runs; see Recall below |
 
 The tests establish implementation correctness. The runs establish that every variant
 learns. Neither establishes that surprise-gated plasticity is better than coactivation
@@ -238,6 +238,12 @@ help on this corpus, which has no long-range structure to store.
 | random mapping, 0.97 | 8 pairs, 64 tok | 0.070 | 0.070 | 1000 steps; horizon was reachable and the state was still ignored |
 | random filler, 0.97 | 8 pairs, 64 tok | 0.086 | 0.086 | 1500 steps; `carried == reset == zero`, loss 2.786 vs the 2.773 floor |
 | random filler, lr 1e-3 | 4 pairs, 32 tok | 0.125 | 0.062 | `carried == zero` exactly; the reset control is out of distribution (see below) |
+| centered, surprise (`phsn1-transition-c`) | 4 pairs, 32 tok, pilot | 0.125 | 0.070 | seed 0, 1000 steps; zerostate 0.125 |
+| centered, coact (`phsn1-coact-transition-c`) | 4 pairs, 32 tok, pilot | 0.055 | 0.055 | seed 0, 1000 steps; zerostate 0.055 |
+| centered, surprise (`phsn1-transition-c`) | 8 pairs, 64 tok, grid | 0.039–0.086 (mean 0.057) | 0.039–0.086 (mean 0.055) | seeds 0–2, 1000 steps; zerostate 0.039–0.086 (mean 0.057) |
+| centered, coact (`phsn1-coact-transition-c`) | 8 pairs, 64 tok, grid | 0.039–0.086 (mean 0.057) | 0.039–0.086 (mean 0.057) | seeds 0–2, 1000 steps; zerostate 0.039–0.102 (mean 0.065) |
+| centered, coact, no prediction (`phsn0-transition-c`) | 8 pairs, 64 tok, grid | 0.039–0.086 (mean 0.057) | 0.039–0.086 (mean 0.057) | seeds 0–2, 1000 steps; zerostate 0.039–0.109 (mean 0.070) |
+| centered, surprise, decay 0.7 (`phsn1-transition-c-fast`) | 8 pairs, 64 tok, grid | 0.039–0.086 (mean 0.055) | 0.039–0.086 (mean 0.055) | seeds 0–2, 1000 steps; zerostate 0.039–0.086 (mean 0.055) |
 
 The first 64-token failure was a horizon limit: with decay 0.7 a trace `t` tokens old is
 `0.7^t` relative to the freshest write, which underflows over a 44-token gap. Fixing the
